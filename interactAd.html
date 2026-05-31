@@ -394,54 +394,57 @@ async function callLLM(messages, model) {
 
 /** 调用 Seedream 图片生成模型 */
 async function generateImage(prompt) {
-    // Seedream 官方支持的尺寸（来自火山引擎文档）:
-    //   竖版 3:4 → 864x1152   竖版 9:16 → 720x1280   方形 1:1 → 1024x1024
-    // Ark 协议是 Seedream 原生协议，优先使用；OpenAI 协议作为备选
-    const endpoints = [
-        { url: `${API_BASE}/images/generations`, label: 'OpenAI' },
-        { url: 'https://tokendance.space/gateway/ark/v3/images/generations', label: 'Ark' },
-    ];
-    const sizes = ['864x1152', '1024x1024'];
+    // Seedream 5.0 Lite 要求总像素 ≥ 3,686,400
+    // 2048×2048 = 4,194,304 ✓  |  1440×2560 = 3,686,400 ✓（但生成慢易超时）
+    // 只用 OpenAI 端点，Ark 端点浏览器 CORS 不通
+    const url = `${API_BASE}/images/generations`;
+    const sizes = ['2048x2048', '1440x2560'];
+    const TIMEOUT = 180000; // 3 分钟超时，大图生成慢
     let lastError = null;
 
-    for (const ep of endpoints) {
-        for (const size of sizes) {
-            try {
-                const resp = await fetch(ep.url, {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${getApiKey()}`,
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        model: getImageModel(),
-                        prompt: prompt,
-                        size: size,
-                        response_format: 'url',
-                    }),
-                });
-                if (!resp.ok) {
-                    const errText = await resp.text();
-                    lastError = `图片生成失败 [${ep.label}] (${resp.status}): ${errText}`;
-                    // 尺寸不合法 → 换下一个尺寸
-                    if (errText.includes('size') || errText.includes('Size') || errText.includes('InvalidParameter')) {
-                        continue;
-                    }
-                    // 其他错误 → 换下一个端点
-                    break;
+    for (const size of sizes) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), TIMEOUT);
+        try {
+            const resp = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${getApiKey()}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    model: getImageModel(),
+                    prompt: prompt,
+                    size: size,
+                    response_format: 'url',
+                }),
+                signal: controller.signal,
+            });
+            clearTimeout(timer);
+            if (!resp.ok) {
+                const errText = await resp.text();
+                lastError = `图片生成失败 (${resp.status}): ${errText}`;
+                if (errText.includes('size') || errText.includes('Size') || errText.includes('InvalidParameter') || errText.includes('pixel')) {
+                    continue;
                 }
-                const json = await resp.json();
-                if (json.data && json.data[0]) {
-                    return json.data[0].url || json.data[0].b64_json;
-                }
-                throw new Error('返回数据格式异常');
-            } catch (e) {
-                lastError = e.message;
-                if (!e.message.includes('size') && !e.message.includes('Size') && !e.message.includes('InvalidParameter')) {
-                    break; // 非尺寸错误 → 换端点
-                }
-                // 尺寸错误 → 继续试下一个尺寸
+                throw new Error(lastError);
             }
+            const json = await resp.json();
+            if (json.data && json.data[0]) {
+                return json.data[0].url || json.data[0].b64_json;
+            }
+            throw new Error('返回数据格式异常');
+        } catch (e) {
+            clearTimeout(timer);
+            if (e.name === 'AbortError') {
+                lastError = `图片生成超时（${TIMEOUT/1000}秒），尺寸 ${size} 可能过大`;
+                continue;
+            }
+            lastError = e.message;
+            if (lastError.includes('size') || lastError.includes('Size') || lastError.includes('InvalidParameter') || lastError.includes('pixel')) {
+                continue;
+            }
+            throw e;
         }
     }
     throw new Error(lastError || '图片生成失败');
